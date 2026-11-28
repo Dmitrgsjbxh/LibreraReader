@@ -1,0 +1,290 @@
+name: Patch Official Librera Releases Offline (MuPDF, FdroidW, LibreraX)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: 'Какую версию пропатчить'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - mupdf
+          - fdroidw
+          - librerax
+      release_tag:
+        description: 'Тег релиза (оставьте пустым для автоматического поиска последнего)'
+        type: string
+        default: ''
+      remove_extra_perms:
+        description: 'Удалить также ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE и RECEIVE_BOOT_COMPLETED'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  patch:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: mupdf
+            label: Librera Fdroid (MuPDF, arm64)
+            asset_regex: '^Librera\.Fdroid-[^/]*mupdf[^/]*arm64\.apk$'
+            fallback_regex: ''
+            artifact_name: Librera-Fdroid-MuPDF-Offline-arm64
+            alias: librera_mupdf
+          - id: fdroidw
+            label: Librera FdroidW (WebView/PDFium, arm64)
+            asset_regex: '^Librera\.FdroidW-[^/]*arm64\.apk$'
+            fallback_regex: ''
+            artifact_name: Librera-FdroidW-WebView-Offline-arm64
+            alias: librera_fdroidw
+          - id: librerax
+            label: LibreraX PRO (HTML5 WebView/PDFium)
+            asset_regex: '^LibreraX-PRO-[^/]*\.apk$'
+            fallback_regex: '^LibreraX[^/]*\.apk$'
+            artifact_name: LibreraX-PRO-Offline
+            alias: librerax
+
+    steps:
+      - name: Установка JDK 17
+        if: ${{ (inputs.variant || 'all') == 'all' || inputs.variant == matrix.id }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Скачивание официального APK из релизов foobnix/LibreraReader
+        if: ${{ (inputs.variant || 'all') == 'all' || inputs.variant == matrix.id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSET_REGEX: ${{ matrix.asset_regex }}
+          FALLBACK_REGEX: ${{ matrix.fallback_regex }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 -u - << 'EOF'
+          import json, os, re, sys, urllib.request
+
+          repo = "foobnix/LibreraReader"
+          pattern = re.compile(os.environ["ASSET_REGEX"], re.I)
+          fallback_raw = os.environ.get("FALLBACK_REGEX", "").strip()
+          fallback = re.compile(fallback_raw, re.I) if fallback_raw else None
+          release_tag = os.environ.get("RELEASE_TAG", "").strip()
+          token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+          def gh_get(url):
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "librera-offline-patcher",
+              }
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read().decode("utf-8"))
+
+          if release_tag:
+              releases = [gh_get(f"https://api.github.com/repos/{repo}/releases/tags/{release_tag}")]
+          else:
+              releases = gh_get(f"https://api.github.com/repos/{repo}/releases?per_page=20")
+
+          found = None
+          for rel in releases:
+              if rel.get("draft"):
+                  continue
+              assets = rel.get("assets", [])
+              for a in assets:
+                  if pattern.search(a["name"]):
+                      found = (rel["tag_name"], a["name"], a["browser_download_url"], a["size"])
+                      break
+              if found:
+                  break
+              if fallback:
+                  for a in assets:
+                      if fallback.search(a["name"]):
+                          found = (rel["tag_name"], a["name"], a["browser_download_url"], a["size"])
+                          break
+              if found:
+                  break
+
+          if not found:
+              print(f"ОШИБКА: не найден APK по шаблону {os.environ['ASSET_REGEX']}")
+              sys.exit(1)
+
+          tag, name, url, size = found
+          print(f"Релиз: {tag}")
+          print(f"Файл:  {name} ({size / (1024 * 1024):.2f} МБ)")
+
+          req = urllib.request.Request(url, headers={"User-Agent": "librera-offline-patcher"})
+          with urllib.request.urlopen(req, timeout=300) as r, open("original.apk", "wb") as out:
+              while True:
+                  chunk = r.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  out.write(chunk)
+
+          base_name = re.sub(r"\.apk$", "", name, flags=re.I)
+          out_name = f"{base_name}-Offline.apk"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"ORIG_NAME={name}\n")
+              envf.write(f"OUT_NAME={out_name}\n")
+          EOF
+
+      - name: Скачивание последней версии Apktool
+        if: ${{ (inputs.variant || 'all') == 'all' || inputs.variant == matrix.id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -u - << 'EOF'
+          import json, os, sys, urllib.request
+
+          token = os.environ.get("GITHUB_TOKEN", "").strip()
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "librera-offline-patcher",
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/iBotPeaches/Apktool/releases/latest",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req, timeout=60) as r:
+              rel = json.loads(r.read().decode("utf-8"))
+
+          jar = next((a for a in rel.get("assets", []) if a["name"].endswith(".jar")), None)
+          if not jar:
+              print("ОШИБКА: не найден jar-файл в последнем релизе Apktool.")
+              sys.exit(1)
+
+          print(f"Скачивание Apktool {rel['tag_name']}: {jar['name']}")
+          req2 = urllib.request.Request(
+              jar["browser_download_url"],
+              headers={"User-Agent": "librera-offline-patcher"},
+          )
+          with urllib.request.urlopen(req2, timeout=180) as r, open("apktool.jar", "wb") as out:
+              while True:
+                  chunk = r.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  out.write(chunk)
+          EOF
+
+      - name: Удаление сетевых разрешений из AndroidManifest.xml и пересборка APK
+        if: ${{ (inputs.variant || 'all') == 'all' || inputs.variant == matrix.id }}
+        env:
+          REMOVE_EXTRA_PERMS: ${{ inputs.remove_extra_perms }}
+        run: |
+          java -Xmx2g -jar apktool.jar d -f -s -o decoded original.apk
+
+          python3 -u - << 'EOF'
+          import os, re
+          import xml.etree.ElementTree as ET
+
+          manifest_path = "decoded/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          perms = ["android.permission.INTERNET"]
+          if os.environ.get("REMOVE_EXTRA_PERMS", "true").lower() != "false":
+              perms.extend([
+                  "android.permission.ACCESS_NETWORK_STATE",
+                  "android.permission.ACCESS_WIFI_STATE",
+                  "android.permission.RECEIVE_BOOT_COMPLETED",
+              ])
+
+          removed = []
+          for p in perms:
+              pattern = (
+                  r"[ \t]*<uses-permission(?:-sdk-23)?\b[^>]*\bandroid:name\s*=\s*[\"']"
+                  + re.escape(p)
+                  + r"[\"'][^>]*?(?:/>|>.*?</uses-permission(?:-sdk-23)?>)[ \t]*\r?\n?"
+              )
+              new_content, count = re.subn(pattern, "", content, flags=re.DOTALL)
+              if count:
+                  removed.append(f"{p} (x{count})")
+                  content = new_content
+
+          ET.fromstring(content)
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(content)
+
+          print("Удалённые разрешения:", ", ".join(removed) if removed else "не найдены")
+          EOF
+
+          java -Xmx2g -jar apktool.jar b -f -o rebuilt.apk decoded
+
+      - name: Выравнивание, подпись и проверка готового APK
+        if: ${{ (inputs.variant || 'all') == 'all' || inputs.variant == matrix.id }}
+        env:
+          KEY_ALIAS: ${{ matrix.alias }}
+          REMOVE_EXTRA_PERMS: ${{ inputs.remove_extra_perms }}
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+
+          keytool -genkeypair -v -keystore "$PWD/offline.p12" -storetype PKCS12 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias "$KEY_ALIAS" -storepass 123456 -keypass 123456 \
+            -dname "CN=LibreraOffline, OU=Offline, O=Local, L=Local, S=Local, C=US"
+
+          if "$BUILD_TOOLS/zipalign" -P 16 -f 4 rebuilt.apk aligned.apk 2>/dev/null; then
+            echo "Выполнено выравнивание: zipalign -P 16"
+          else
+            "$BUILD_TOOLS/zipalign" -f -p 4 rebuilt.apk aligned.apk
+            echo "Выполнено выравнивание: zipalign -p 4"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$PWD/offline.p12" \
+            --ks-type PKCS12 \
+            --ks-pass pass:123456 \
+            --key-pass pass:123456 \
+            --ks-key-alias "$KEY_ALIAS" \
+            --out "$OUT_NAME" \
+            aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_NAME"
+
+          echo "=== Размер исходного и пропатченного APK ==="
+          ls -lh original.apk "$OUT_NAME"
+
+          echo "=== Проверка разрешений в $OUT_NAME ==="
+          PERMS=$("$BUILD_TOOLS/aapt2" dump permissions "$OUT_NAME")
+          echo "$PERMS"
+
+          if echo "$PERMS" | grep -Fq "android.permission.INTERNET"; then
+            echo "ОШИБКА: разрешение android.permission.INTERNET всё ещё в APK!"
+            exit 1
+          fi
+
+          if [ "${REMOVE_EXTRA_PERMS:-true}" != "false" ]; then
+            for FORBIDDEN in \
+              "android.permission.ACCESS_NETWORK_STATE" \
+              "android.permission.ACCESS_WIFI_STATE" \
+              "android.permission.RECEIVE_BOOT_COMPLETED"; do
+              if echo "$PERMS" | grep -Fq "$FORBIDDEN"; then
+                echo "ОШИБКА: разрешение $FORBIDDEN всё ещё в APK!"
+                exit 1
+              fi
+            done
+          fi
+
+          echo "=== Нативные библиотеки внутри APK ==="
+          unzip -l "$OUT_NAME" | grep '\.so$' || true
+
+          echo "=== Итоговый ID пакета, версия и название ==="
+          "$BUILD_TOOLS/aapt2" dump badging "$OUT_NAME" | grep -E "^(package:|application-label)" || true
+
+      - name: Загрузка готового APK
+        if: ${{ (inputs.variant || 'all') == 'all' || inputs.variant == matrix.id }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ env.OUT_NAME }}
